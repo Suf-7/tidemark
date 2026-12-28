@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 
 import psycopg
+from confluent_kafka import Consumer, KafkaException, TopicPartition
 from confluent_kafka.admin import AdminClient
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -90,6 +91,10 @@ class Stack:
     def logs(self, service: str) -> str:
         raise NotImplementedError
 
+    def kafka_transactions(self, *args: str) -> None:
+        """Run Kafka's own kafka-transactions.sh."""
+        raise NotImplementedError
+
 
 class ComposeStack(Stack):
     def _run(self, *args: str, check: bool = True) -> str:
@@ -110,7 +115,12 @@ class ComposeStack(Stack):
         self._run("down", "-v", "--remove-orphans")
 
     def logs(self, service: str) -> str:
-        return self._run("logs", "--no-color", "--tail", "200", service, check=False)
+        return self._run("logs", "--no-color", "--tail", "3000", service, check=False)
+
+    def kafka_transactions(self, *args: str) -> None:
+        tool = "/opt/kafka/bin/kafka-transactions.sh"
+        server = ["--bootstrap-server", "localhost:9092"]
+        self._run("exec", "-T", "kafka", tool, *server, *args)
 
 
 class LocalStack(Stack):
@@ -252,7 +262,13 @@ class LocalStack(Stack):
 
     def logs(self, service: str) -> str:
         path = self.state / f"{service}.log"
-        return path.read_text(errors="replace")[-20000:] if path.exists() else ""
+        return path.read_text(errors="replace")[-400000:] if path.exists() else ""
+
+    def kafka_transactions(self, *args: str) -> None:
+        tool = str(self.tools / "kafka/bin/kafka-transactions.sh")
+        env = {**self.env, "LOG_DIR": str(self.state / "tool-logs")}
+        command = [tool, "--bootstrap-server", KAFKA, *args]
+        subprocess.run(command, check=True, capture_output=True, env=env)
 
 
 def _alive(pid: str) -> bool:
@@ -300,3 +316,82 @@ def restart_failed_tasks() -> bool:
             pass
         return False
     return bool(tasks) and all(t["state"] == "RUNNING" for t in tasks)
+
+
+class Operator:
+    """Does what someone on call would do. It never touches the lake.
+
+    It restarts failed connector tasks, and it clears hanging transactions. When
+    a lone broker is killed, Kafka can forget a transaction that its partitions
+    still hold open. It then never times out, and nobody can read past it.
+    """
+
+    # The connector's transactions time out after 5 seconds.
+    HANGING_AFTER = 15
+
+    def __init__(self, stack: Stack):
+        self.stack = stack
+        self.aborted = 0
+        self._stuck: dict[tuple[str, int], tuple[int, float]] = {}
+        self._checked = 0.0
+
+    def tend(self) -> None:
+        restart_failed_tasks()
+        now = time.monotonic()
+        if now - self._checked < 2:
+            return
+        self._checked = now
+        try:
+            open_now = self._open_transactions()
+        except KafkaException:
+            self._stuck.clear()  # the broker is away
+            return
+        self._stuck = {
+            p: self._stuck[p]
+            if self._stuck.get(p, (None,))[0] == start
+            else (start, now)
+            for p, start in open_now.items()
+        }
+        hanging = {
+            p: start
+            for p, (start, since) in self._stuck.items()
+            if now - since > self.HANGING_AFTER
+        }
+        for (topic, partition), start in hanging.items():
+            self.stack.kafka_transactions(
+                "abort", "--topic", topic, "--partition", str(partition),
+                "--start-offset", str(start),
+            )  # fmt: skip
+        if hanging:
+            self.aborted += 1
+            self._stuck.clear()
+
+    def _open_transactions(self) -> dict[tuple[str, int], int]:
+        """The offset at which each partition's oldest open transaction starts."""
+        ends = []
+        for level in ("read_committed", "read_uncommitted"):
+            consumer = Consumer(
+                {
+                    "bootstrap.servers": KAFKA,
+                    "group.id": "tidemark-operator",
+                    "isolation.level": level,
+                    "log_level": 0,
+                }
+            )
+            try:
+                ends.append(
+                    {
+                        (name, p): consumer.get_watermark_offsets(
+                            TopicPartition(name, p), timeout=2
+                        )[1]
+                        for name, topic in consumer.list_topics(
+                            timeout=2
+                        ).topics.items()
+                        if not name.startswith("__")
+                        for p in topic.partitions
+                    }
+                )
+            finally:
+                consumer.close()
+        committed, written = ends
+        return {p: o for p, o in committed.items() if o < written.get(p, o)}

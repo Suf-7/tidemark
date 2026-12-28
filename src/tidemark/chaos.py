@@ -21,9 +21,11 @@ from .stack import (
     PG_DSN,
     READY,
     ROOT,
+    Operator,
+    Stack,
     deploy_connector,
     get_stack,
-    restart_failed_tasks,
+    request,
     wait_for,
 )
 
@@ -103,12 +105,13 @@ def run(
     accounts: int,
     rate: float,
     workdir: Path,
-    kills: bool = True,
+    victims: tuple[str, ...] = VICTIMS,
     compare: bool = True,
     keep: bool = False,
 ) -> dict:
     rng = random.Random(seed)
     stack = get_stack()
+    operator = Operator(stack)
     stack.destroy()
     workdir.mkdir(parents=True, exist_ok=True)
     clock = time.monotonic()
@@ -137,15 +140,18 @@ def run(
                 sink.start()
             wait_for(lambda: lakes["tidemark"].commit().id > 0, "the first commit")
             begun = time.time_ns() // 1_000_000
-            events = _havoc(stack, sinks, rng, seconds, kills, say)
+            events = _havoc(stack, operator, sinks, rng, seconds, victims, say)
             ended = time.time_ns() // 1_000_000
         finally:
             load.stop()
         say(f"stopped the load after {load.done} transactions, catching up")
-        final = _settle(lakes, sinks)
+        final = _settle(lakes, sinks, operator)
         for sink in sinks.values():
             sink.stop()
-        say("caught up, auditing every version")
+        if any(final.values()):
+            say(f"did not catch up, rows that differ: {final}")
+            _save_logs(stack, workdir)
+        say("auditing every version")
         report = {
             "seed": seed,
             "started_ms": begun,
@@ -153,6 +159,7 @@ def run(
             "accounts": accounts,
             "source_transactions": load.done,
             "kills": [asdict(k) for k in events],
+            "hanging_transactions_cleared": operator.aborted,
             "freshness": _freshness(lakes["tidemark"]),
         }
         # The per-table lake is incomplete during the first load. That is expected,
@@ -165,8 +172,7 @@ def run(
         (workdir / "report.json").write_text(json.dumps(report))
         return report
     except BaseException:
-        for service in READY:
-            (workdir / f"{service}.log").write_text(stack.logs(service))
+        _save_logs(stack, workdir)
         raise
     finally:
         for sink in locals().get("sinks", {}).values():
@@ -176,20 +182,30 @@ def run(
             stack.destroy()
 
 
-def _havoc(stack, sinks, rng, seconds, kills, say) -> list[Kill]:
+def _save_logs(stack: Stack, workdir: Path) -> None:
+    for service in READY:
+        (workdir / f"{service}.log").write_text(stack.logs(service))
+    try:
+        status = json.dumps(request("GET", "/connectors/bank/status"), indent=2)
+    except OSError as error:
+        status = str(error)
+    (workdir / "connector-status.json").write_text(status)
+
+
+def _havoc(stack, operator, sinks, rng, seconds, victims, say) -> list[Kill]:
     done: list[Kill] = []
     deadline = time.monotonic() + seconds
     # Go through every kind of victim before repeating, in a random order.
     queue: list[str] = []
     while (left := deadline - time.monotonic()) > 0:
-        time.sleep(min(left, rng.uniform(1.0, 4.0) if kills else 0.5))
+        time.sleep(min(left, rng.uniform(1.0, 4.0) if victims else 0.5))
         for sink in sinks.values():
             sink.ensure()
-        restart_failed_tasks()
-        if not kills or time.monotonic() > deadline:
+        operator.tend()
+        if not victims or time.monotonic() > deadline:
             continue
         if not queue:
-            queue = rng.sample(VICTIMS, len(VICTIMS))
+            queue = rng.sample(victims, len(victims))
         victim = queue.pop()
         kill = Kill(time.time_ns() // 1_000_000, victim)
         say(f"kill -9 {victim}")
@@ -210,19 +226,21 @@ def _havoc(stack, sinks, rng, seconds, kills, say) -> list[Kill]:
     return done
 
 
-def _settle(lakes: dict[str, Lake], sinks: dict[str, SinkProcess]) -> dict[str, int]:
+def _settle(
+    lakes: dict[str, Lake], sinks: dict[str, SinkProcess], operator: Operator
+) -> dict[str, int]:
     """Wait until the lakes match Postgres, and report what still differs."""
     left: dict[str, int] = {}
 
     def equal() -> bool:
-        restart_failed_tasks()
+        operator.tend()
         for sink in sinks.values():
             sink.ensure()
         for name, lake in lakes.items():
             left[name] = sum(differences(lake, PG_DSN).values())
         return not any(left.values())
 
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 120
     while not equal() and time.monotonic() < deadline:
         time.sleep(0.5)
     return left

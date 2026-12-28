@@ -41,7 +41,7 @@ jobs:
           python-version: "3.13"
           cache: pip
       - run: pip install -e .
-      - run: docker compose pull -q
+      - run: for i in 1 2 3 4; do docker compose pull -q && break; sleep 15; done
       - name: Move money, kill services, audit every version
         run: |
           seed=${{ matrix.seed }}

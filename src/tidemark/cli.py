@@ -41,7 +41,7 @@ def _chaos(args, config) -> int:
     report = chaos.run(
         config, args.config, seconds=args.seconds, seed=args.seed,
         accounts=args.accounts, rate=args.rate, workdir=args.work,
-        kills=not args.calm, compare=not args.no_compare, keep=args.keep,
+        victims=tuple(args.kill), compare=not args.no_compare, keep=args.keep,
     )  # fmt: skip
     for name in ("tidemark", "per_table"):
         if name in report:
@@ -85,7 +85,10 @@ def main() -> int:
     p.add_argument("--accounts", type=int, default=1000)
     p.add_argument("--rate", type=float, default=200, help="transactions per second")
     p.add_argument("--work", type=Path, default=chaos.default_workdir())
-    p.add_argument("--calm", action="store_true", help="do not kill anything")
+    p.add_argument(
+        "--kill", nargs="*", default=chaos.VICTIMS, choices=sorted(set(chaos.VICTIMS)),
+        help="services to kill; none if the list is empty",
+    )  # fmt: skip
     p.add_argument("--no-compare", action="store_true", help="skip the per-table sink")
     p.add_argument("--keep", action="store_true", help="leave the services running")
 
