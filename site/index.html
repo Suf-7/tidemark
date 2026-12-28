@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tidemark: change data capture that keeps transactions whole</title>
+<meta name="description" content="A Postgres to Delta Lake pipeline, tested by killing its services while money moves and auditing every version of the lake.">
+<style>
+:root {
+  color-scheme: light;
+  --page: #f6f6f4; --surface: #ffffff; --text: #191919; --muted: #666666;
+  --line: #e4e4e1; --naive: #f47230; --ours: #257de0; --bad: #dc3c3d; --good: #0aac23;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #111111; --surface: #191919; --text: #efefef; --muted: #9c9c9c;
+    --line: #303030; --naive: #e76624; --ours: #338ced;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); font: 16px/1.6 system-ui, "Segoe UI", sans-serif; }
+main { max-width: 960px; margin: 0 auto; padding: 56px 20px 72px; }
+h1 { font-size: clamp(28px, 5vw, 42px); line-height: 1.15; letter-spacing: -.02em; margin: 0 0 16px; max-width: 24ch; text-wrap: balance; }
+h2 { font-size: 21px; margin: 48px 0 8px; }
+p { max-width: 68ch; margin: 0 0 14px; }
+a { color: inherit; text-underline-offset: 3px; }
+.muted { color: var(--muted); }
+.links a { margin-right: 20px; font-weight: 600; }
+.tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 32px 0 12px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; }
+.tile b { display: block; font-size: clamp(24px, 5vw, 36px); font-weight: 600; line-height: 1.25; }
+.key { display: inline-block; width: 14px; height: 3px; border-radius: 2px; margin-right: 8px; vertical-align: middle; }
+.verdict { font-size: 14px; color: var(--muted); }
+.chart { position: relative; }
+.chart h3 { font-size: 16px; margin: 0; }
+svg { display: block; width: 100%; height: auto; margin-top: 10px; outline-offset: 4px; }
+svg text { fill: var(--muted); font: 12px system-ui, "Segoe UI", sans-serif; }
+#tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 13px; box-shadow: 0 4px 16px #0002; white-space: nowrap; }
+#tip strong { font-size: 14px; }
+.scroll { overflow-x: auto; max-height: 320px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 6px 16px 6px 0; border-bottom: 1px solid var(--line); }
+summary { cursor: pointer; margin-top: 12px; }
+ol { padding-left: 20px; max-width: 68ch; } li { margin-bottom: 8px; }
+code { font-size: .92em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Copy a database without losing track of the money</h1>
+  <p>Tidemark streams changes from Postgres through Debezium and Kafka into Delta Lake. A bank transfer changes two balances and adds a record. Most pipelines copy each table separately, so for a moment the lake can show money that has left one account and not reached the other. Tidemark only ever shows whole transactions.</p>
+  <p class="links"><a href="https://github.com/Suf-7/tidemark">Code and design notes</a></p>
+
+  <div class="tiles">
+    <div class="card tile"><span class="key" style="background:var(--naive)"></span>Table by table<b id="naive-n"></b><span class="verdict" id="naive-v"></span></div>
+    <div class="card tile"><span class="key" style="background:var(--ours)"></span>Tidemark<b id="ours-n"></b><span class="verdict" id="ours-v"></span></div>
+  </div>
+
+  <div class="card chart">
+    <h3>Money missing from the lake, or counted twice</h3>
+    <div class="muted" id="sub"></div>
+    <svg id="plot" viewBox="0 0 900 380" tabindex="0" role="img" aria-label="Error in the total balance over time for both pipelines. Use the arrow keys to read values."></svg>
+    <div id="tip" hidden></div>
+    <details><summary>Show the numbers</summary><div class="scroll"><table><thead><tr><th>Second</th><th>Pipeline or event</th><th>Error in total</th><th>Accounts that do not add up</th></tr></thead><tbody id="rows"></tbody></table></div></details>
+  </div>
+  <p class="muted" id="about" style="margin-top:14px"></p>
+
+  <h2>How it stays right</h2>
+  <ol>
+    <li><strong>Rebuild transactions.</strong> Debezium marks where each transaction ends and how many events it had. Tidemark holds events until all of them are here, then releases transactions in commit order.</li>
+    <li><strong>Publish all tables at once.</strong> Delta Lake commits one table at a time. After writing them, Tidemark creates one small file naming the version of each table. Readers follow that file, so they never see half a batch.</li>
+    <li><strong>Recover by rewinding.</strong> The same file stores the Kafka positions. After a crash, tables go back to the versions it names, and reading resumes from those positions.</li>
+  </ol>
+</main>
+<script type="module">
+const run = await (await fetch("run.json")).json();
+const $ = id => document.getElementById(id);
+const money = cents => (cents < 0 ? "−" : cents > 0 ? "+" : "") + "$" + Math.abs(cents / 100).toLocaleString("en-US", { maximumFractionDigits: 0 });
+const css = name => `var(--${name})`;
+const series = [
+  { id: "naive", name: "Table by table", data: run.per_table },
+  { id: "ours", name: "Tidemark", data: run.tidemark },
+];
+for (const s of series) {
+  const { versions, wrong_versions: wrong, worst_error_cents: worst } = s.data;
+  $(`${s.id}-n`).textContent = `${wrong} of ${versions} wrong`;
+  $(`${s.id}-v`).textContent = wrong ? `✕ Versions of the lake that did not balance. Worst: ${money(worst).slice(1)} off` : "✓ Every version of the lake balanced to the cent";
+}
+const t0 = run.started_ms;
+const last = Math.max(...series.map(s => s.data.timeline.at(-1)[0]));
+const span = (last - t0) / 1000;
+const seconds = ms => Math.max(0, (ms - t0) / 1000);
+$("sub").textContent = "Each step is one published version. The line should stay at zero.";
+$("about").textContent = `A recorded run, not a live one: ${run.source_transactions.toLocaleString("en-US")} transactions across ${run.accounts.toLocaleString("en-US")} accounts, with ${run.kills.length} services killed with SIGKILL. Both pipelines read the same Kafka topics, and both matched Postgres exactly once the load stopped. The difference is what a reader sees in between.`;
+
+const svg = $("plot"), W = Math.max(320, Math.round(svg_width())), L = 58, R = 10;
+svg.setAttribute("viewBox", `0 0 ${W} 380`);
+function svg_width() { return $("plot").getBoundingClientRect().width; }
+const add = (tag, attrs, text) => {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  if (text != null) el.textContent = text;
+  svg.append(el); return el;
+};
+const x = s => L + s / span * (W - L - R);
+const worst = Math.max(1, ...series.map(s => s.data.worst_error_cents));
+const nice = [1, 2, 5, 10].map(m => m * 10 ** Math.floor(Math.log10(worst))).find(v => v >= worst);
+const panels = [{ top: 62, h: 120 }, { top: 220, h: 120 }];
+
+series.forEach((s, i) => {
+  const { top, h } = panels[i], mid = top + h / 2;
+  s.y = v => mid - v / nice * (h / 2);
+  for (const v of [nice, 0, -nice]) {
+    add("line", { x1: L, x2: W - R, y1: s.y(v), y2: s.y(v), stroke: css("line") });
+    add("text", { x: L - 8, y: s.y(v) + 4, "text-anchor": "end" }, v ? (v > 0 ? "+" : "−") + "$" + Intl.NumberFormat("en", { notation: "compact" }).format(nice / 100) : "$0");
+  }
+  add("text", { x: L, y: top - 8, style: "fill:var(--text);font-weight:600" }, s.name);
+});
+for (const k of run.kills) {
+  const at = x(seconds(k.at_ms));
+  add("line", { x1: at, x2: at, y1: 26, y2: 340, stroke: css("bad"), "stroke-width": 1, opacity: .45 });
+  add("path", { d: `M${at - 4} 16l8 8m0-8l-8 8`, stroke: css("bad"), "stroke-width": 2 });
+}
+add("text", { x: L - 8, y: 24, "text-anchor": "end" }, "kill -9");
+for (const s of series) {
+  let d = "";
+  for (const [ms, error] of s.data.timeline) {
+    const px = x(seconds(ms)).toFixed(1), py = s.y(error).toFixed(1);
+    d += d ? `H${px}V${py}` : `M${px} ${py}`;
+  }
+  add("path", { d: d + `H${W - R}`, fill: "none", stroke: css(s.id), "stroke-width": 2, "stroke-linejoin": "round" });
+}
+for (let s = 0; s <= span; s += W < 600 ? 20 : 10) add("text", { x: x(s), y: 366, "text-anchor": "middle" }, `${s}s`);
+
+const cross = add("line", { y1: 26, y2: 340, stroke: css("muted"), visibility: "hidden" });
+const at = (s, sec) => s.data.timeline.filter(p => seconds(p[0]) <= sec).at(-1);
+const tip = $("tip");
+let now = 0;
+function show(sec) {
+  now = Math.min(span, Math.max(0, sec));
+  const px = x(now);
+  cross.setAttribute("x1", px); cross.setAttribute("x2", px); cross.setAttribute("visibility", "visible");
+  tip.replaceChildren();
+  const line = (color, strong, text) => {
+    const div = document.createElement("div");
+    if (color) { const key = document.createElement("span"); key.className = "key"; key.style.background = css(color); div.append(key); }
+    const b = document.createElement("strong"); b.textContent = strong; div.append(b, " " + text); tip.append(div);
+  };
+  line(null, `${now.toFixed(1)}s`, "");
+  for (const s of series) { const p = at(s, now); line(s.id, p ? money(p[1]) : "–", p ? `${s.name}, ${p[2]} accounts off` : s.name); }
+  const kill = run.kills.find(k => Math.abs(seconds(k.at_ms) - now) < .5);
+  if (kill) line("bad", "kill -9", kill.service);
+  tip.hidden = false;
+  const box = svg.getBoundingClientRect(), left = px / W * box.width + svg.offsetLeft;
+  tip.style.left = (left + tip.offsetWidth + 24 > box.width ? left - tip.offsetWidth - 12 : left + 14) + "px";
+  tip.style.top = `${svg.getBoundingClientRect().top - svg.parentElement.getBoundingClientRect().top + 30}px`;
+}
+const hide = () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); };
+svg.addEventListener("pointermove", e => { const b = svg.getBoundingClientRect(); show(((e.clientX - b.left) / b.width * W - L) / (W - L - R) * span); });
+svg.addEventListener("pointerleave", hide); svg.addEventListener("blur", hide);
+svg.addEventListener("focus", () => show(now));
+svg.addEventListener("keydown", e => { const by = { ArrowLeft: -.5, ArrowRight: .5 }[e.key]; if (by) { e.preventDefault(); show(now + by); } });
+
+const rows = [
+  ...series.flatMap(s => s.data.timeline.map(([ms, e, n]) => [seconds(ms), s.name, money(e), n])),
+  ...run.kills.map(k => [seconds(k.at_ms), `kill -9 ${k.service}`, "", ""]),
+].sort((a, b) => a[0] - b[0]);
+for (const r of rows) {
+  const tr = document.createElement("tr");
+  r.forEach((v, i) => { const td = document.createElement("td"); td.textContent = i ? v : v.toFixed(1); tr.append(td); });
+  $("rows").append(tr);
+}
+</script>
+</body>
+</html>

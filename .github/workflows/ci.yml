@@ -1,0 +1,55 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 3 * * 1"
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: pytest -q -n auto
+
+  chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Two fixed seeds, and a new one on every push.
+        seed: ["1", "2", "new"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -e .
+      - run: docker compose pull -q
+      - name: Move money, kill services, audit every version
+        run: |
+          seed=${{ matrix.seed }}
+          [ "$seed" = new ] && seed=${{ github.run_id }}
+          tidemark chaos --seconds 60 --seed "$seed"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-${{ matrix.seed }}
+          path: |
+            work/*.log
+            work/report.json

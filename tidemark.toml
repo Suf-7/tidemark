@@ -1,0 +1,10 @@
+# Debezium's topic.prefix. Tables are read from <prefix>.<schema>.<table>.
+prefix = "bank"
+
+[tables.accounts]
+key = ["id"]
+columns = { id = "bigint", owner = "text", opening = "bigint", balance = "bigint", updated_at = "timestamptz" }
+
+[tables.transfers]
+key = ["id"]
+columns = { id = "bigint", from_account = "bigint", to_account = "bigint", amount = "bigint", status = "text", created_at = "timestamptz" }
