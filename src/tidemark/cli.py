@@ -25,10 +25,12 @@ def _sink(args, config) -> int:
 
 def _query(args, config) -> int:
     lake = Lake(args.lake, config.tables)
-    commit = lake.commit(args.commit)
-    if not commit.id:
-        print("the lake is empty", file=sys.stderr)
+    ids = lake.commit_ids()
+    if not ids or args.commit not in (None, *ids):
+        have = f"it has commits {ids[0]} to {ids[-1]}" if ids else "it is empty"
+        print(f"no such commit in {args.lake}: {have}", file=sys.stderr)
         return 1
+    commit = lake.commit(args.commit)
     with duckdb.connect() as db:
         for table in config.tables:
             db.register(table, lake.read(table, commit))
