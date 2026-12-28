@@ -38,9 +38,9 @@ class Sink:
         kind = PerTableAssembler if per_table else Assembler
         self.assembler = kind(config.prefix, head.lsn, head.snapshot_done)
         self.start = {(t, p): offset for t, p, offset in head.positions}
-        self.assigned: set[tuple[str, int]] = set()
+        self.reached: dict[tuple[str, int], int] = {}
+        self.barrier: tuple[int, dict[tuple[str, int], int]] | None = None
         self.running = True
-        self.notes_read = 0
         self.consumer = Consumer(
             {
                 "bootstrap.servers": brokers,
@@ -60,10 +60,7 @@ class Sink:
 
     def _assign_new_partitions(self) -> None:
         """Debezium creates a table's topic only when its first event arrives."""
-        try:
-            topics = self.consumer.list_topics(timeout=2).topics
-        except KafkaException:
-            return
+        topics = self.consumer.list_topics(timeout=2).topics
         prefix = self.config.prefix
         wanted = {f"{prefix}.transaction", f"{prefix}.notifications"}
         for name, topic in topics.items():
@@ -71,59 +68,67 @@ class Sink:
             is_table = name.startswith(f"{prefix}.") and table in self.config.tables
             if name not in wanted and not is_table:
                 continue
-            new = [p for p in topic.partitions if (name, p) not in self.assigned]
+            new = [p for p in topic.partitions if (name, p) not in self.reached]
+            starts = {(name, p): self.start.get((name, p), 0) for p in new}
             if new:
                 self.consumer.incremental_assign(
-                    [TopicPartition(name, p, self.start.get((name, p), 0)) for p in new]
+                    [TopicPartition(t, p, offset) for (t, p), offset in starts.items()]
                 )
-                self.assigned |= {(name, p) for p in new}
+                self.reached |= starts
 
     def _poll(self) -> None:
         for message in self.consumer.consume(5000, timeout=0.1):
-            is_note = message.topic() == self.assembler.note_topic
+            partition = message.topic(), message.partition()
             if error := message.error():
                 if error.code() == KafkaError._PARTITION_EOF:
-                    if is_note:
-                        self.notes_read = max(self.notes_read, message.offset())
+                    # Kafka's own transaction markers take up offsets but are never
+                    # delivered, so this is the only sign that they were passed.
+                    self._reach(partition, message.offset())
                     continue
                 if error.code() in RETRIABLE or error.retriable():
                     continue
                 raise KafkaException(error)
-            if is_note:
-                self.notes_read = message.offset() + 1
+            self._reach(partition, message.offset() + 1)
             self.assembler.add(
-                message.topic(),
-                message.partition(),
-                message.offset(),
-                message.key(),
-                message.value(),
+                *partition, message.offset(), message.key(), message.value()
             )
 
-    def _notes_are_current(self) -> bool:
-        """True if every notification older than the events read so far is known.
+    def _reach(self, partition: tuple[str, int], offset: int) -> None:
+        self.reached[partition] = max(self.reached.get(partition, 0), offset)
 
-        A second snapshot is announced before any event that follows it, but on
-        another topic. Without this check those events could be applied first.
+    def _settle(self) -> None:
+        """Tell the assembler which transactions have arrived in full.
+
+        Kafka shows an END marker only once it also shows the events before it.
+        So note where every partition ends after reading a marker. When all of
+        them have been read that far, nothing up to that marker is missing. The
+        notifications are included, so a second snapshot is noticed in time.
         """
-        partition = TopicPartition(self.assembler.note_topic, 0)
-        try:
-            _, end = self.consumer.get_watermark_offsets(partition, timeout=2)
-        except KafkaException:
-            return False
-        return self.notes_read >= end
+        if self.barrier is None:
+            lsn = self.assembler.newest_marker()
+            try:
+                self._assign_new_partitions()
+                ends = {
+                    p: self.consumer.get_watermark_offsets(
+                        TopicPartition(*p), timeout=2
+                    )[1]
+                    for p in self.reached
+                }
+            except KafkaException:
+                return  # the broker is away; try again on the next round
+            self.barrier = lsn, ends
+        lsn, ends = self.barrier
+        if all(self.reached[p] >= end for p, end in ends.items()):
+            self.assembler.settle(lsn)
+            self.barrier = None
 
     def run(self) -> None:
         signal.signal(signal.SIGTERM, lambda *_: setattr(self, "running", False))
-        last_write = last_refresh = 0.0
+        last_write = 0.0
         while self.running:
-            now = time.monotonic()
-            if now - last_refresh > 1:
-                self._assign_new_partitions()
-                last_refresh = now
             self._poll()
+            self._settle()
             if time.monotonic() - last_write < self.interval:
-                continue
-            if not self._notes_are_current():
                 continue
             if batch := self.assembler.take():
                 last_write = time.monotonic()

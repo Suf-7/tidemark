@@ -19,11 +19,15 @@ flowchart LR
 
 ## Rebuilding a transaction
 
-With `provide.transaction.metadata`, Debezium sends an END marker for each transaction, holding its commit LSN and event count. [`assembler.py`](../src/tidemark/assembler.py) buffers events until the count is reached, then releases transactions in commit order.
+With `provide.transaction.metadata`, Debezium sends an END marker for each transaction, holding its commit LSN and event count. [`assembler.py`](../src/tidemark/assembler.py) buffers events until a transaction is complete, then releases transactions in commit order.
+
+**Knowing that a transaction is complete.** Waiting for the event count looks obvious, and the first version did that. It is wrong. In CI, a marker said 47 for a transaction of 150 events, after the connector had restarted in the middle of it. Had exactly 47 events arrived at that point, the sink would have published a third of a transaction.
+
+So the count is only used to detect loss. Completeness comes from Kafka instead. With exactly-once mode on, a marker cannot be read before the events that precede it. After reading a marker, [`sink.py`](../src/tidemark/sink.py) asks Kafka where every partition ends. Once it has read that far everywhere, nothing up to that marker can be missing.
 
 **The transaction id is not the same on every event.** It looks like `758:29037736`, a transaction number and an LSN. The LSN is that of the event, so it changes within one transaction. Grouping by the whole id would never complete anything. Only the first part links events together.
 
-**Repeated events.** An at-least-once connector repeats events after a crash. In a probe with two crashes, 145 of 2,031 transactions had repeats. An event is identified by its LSN, table, key and operation. The LSN alone is not enough, because the rows of one multi-row insert can share it.
+**Repeated events.** Debezium repeats events after a crash. In a probe with two crashes, 145 of 2,031 transactions had repeats. Exactly-once mode makes this rare, but killing the broker still caused some. An event is identified by its LSN, table, key and operation. The LSN alone is not enough, because the rows of one multi-row insert can share it.
 
 **Leftovers.** The END marker is on another topic, so a repeated marker can be read before the repeated events it belongs to. Those events would then wait forever and hold the resume position back. Each partition is in commit order. So if an event sits before one that has been applied, and no END marker is waiting for it, its marker has already gone by and it can be dropped.
 
@@ -47,14 +51,14 @@ A crash can leave some tables written and no commit file. On startup, any table 
 
 It is tempting to skip that, since merging the same rows twice gives the same result. That is not enough. After a restart, the next batch may end at a different transaction. One table would then be ahead of the other, inside a published commit.
 
-## A failure the chaos test found
+## A second snapshot
 
-One run stopped making progress. Kafka Connect had been killed seconds after the first snapshot, before it had saved its position. On restart it found no position, took a second snapshot and streamed from there. Changes made between the two snapshots were never sent as events. A sink that ignored the second snapshot would keep going on incomplete data.
+This is another failure the chaos test found. One run stopped making progress. Kafka Connect had been killed seconds after the first snapshot, before it had saved its position. On restart it found no position, took a second snapshot and streamed from there. Changes made between the two snapshots were never sent as events. A sink that ignored the second snapshot would keep going on incomplete data.
 
 Two things changed:
 
 1. Kafka Connect now runs with `exactly.once.source.support`. Events and the connector's position are committed in one Kafka transaction, so one cannot survive without the other.
-2. The position can still be lost in other ways, such as someone resetting the connector. So before each write, the sink checks it has read every notification. If a second snapshot has started, it stops with an error.
+2. The position can still be lost in other ways, such as someone resetting the connector. The check for complete transactions covers the notifications topic too, so the sink reads about a second snapshot before it applies anything after it. If a second snapshot has started, it stops with an error.
 
 ## Limits
 

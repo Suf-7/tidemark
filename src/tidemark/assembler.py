@@ -4,12 +4,17 @@ Debezium spreads a transaction over one topic per table, and Kafka spreads each
 topic over partitions. Nothing arrives together. What it does guarantee:
 
 * events enter each partition in the order their transactions committed;
-* an END marker, on a single-partition topic, gives a transaction's commit LSN
-  and how many events it had;
+* an END marker, on a single-partition topic, gives a transaction's commit LSN,
+  and cannot be read before that transaction's events can be;
 * after a crash, events are repeated, never lost.
 
-The assembler buffers events until a transaction is complete and releases
-transactions strictly in commit order. It does no I/O.
+The marker also has an event count, but it can be too low: if the connector
+restarts inside a transaction, it may count only what came after. So the count
+can show that something is missing, never that everything is here. For that, the
+caller reads every partition up to where it ended when the marker was seen, and
+then calls ``settle``.
+
+The assembler releases transactions strictly in commit order. It does no I/O.
 """
 
 from __future__ import annotations
@@ -24,6 +29,10 @@ Partition = tuple[str, int]
 
 class SourceReset(RuntimeError):
     """The connector lost its place and took another snapshot."""
+
+
+class MissingEvents(RuntimeError):
+    """Kafka does not hold every event of a transaction."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +91,7 @@ class Assembler:
         self.note_topic = f"{prefix}.notifications"
         self.applied_lsn = applied_lsn
         self.snapshot_done = snapshot_done
+        self._settled_lsn = 0
         self._next: dict[Partition, int] = {}
         self._open: dict[int, dict[tuple, Change]] = defaultdict(dict)
         self._ends: deque[_End] = deque()
@@ -157,6 +167,14 @@ class Assembler:
             self._open.pop(self._ends.popleft().xid, None)
         return Batch(lsn, 1, list(rows.values()))
 
+    def newest_marker(self) -> int:
+        """The LSN of the last END marker read, or 0 if none is waiting."""
+        return self._ends[-1].lsn if self._ends else 0
+
+    def settle(self, lsn: int) -> None:
+        """Every event of every transaction up to this LSN has been added."""
+        self._settled_lsn = max(self._settled_lsn, lsn)
+
     def take(self, max_events: int = 50_000) -> Batch | None:
         """Return the next complete transactions, or None if there are none."""
         if not self.snapshot_done:
@@ -164,13 +182,13 @@ class Assembler:
         batch = Batch(self.applied_lsn)
         while self._ends and len(batch.changes) < max_events:
             end = self._ends[0]
+            if end.lsn > self._settled_lsn:
+                break
             events = self._open.get(end.xid, {})
             if len(events) < end.count:
-                break
-            if len(events) > end.count:
-                raise RuntimeError(
+                raise MissingEvents(
                     f"transaction {end.xid} has {len(events)} events, "
-                    f"but its END marker says {end.count}"
+                    f"but its END marker counts {end.count}"
                 )
             self._ends.popleft()
             self._open.pop(end.xid, None)

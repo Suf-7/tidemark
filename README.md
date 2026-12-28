@@ -56,17 +56,17 @@ flowchart LR
   W -->|last| C[Commit file]
 ```
 
-- **Rebuild.** Debezium can mark where each transaction ends and how many events it had. The assembler holds events until all have arrived, then releases transactions in commit order.
+- **Rebuild.** Debezium can mark where each transaction ends. The assembler holds events until Kafka shows that nothing is missing, then releases transactions in commit order.
 - **Publish.** Delta Lake commits one table at a time. After writing the tables, Tidemark creates one small file that names the version of each. Readers follow that file.
 - **Recover.** The same file holds the Kafka positions. After a crash, tables are restored to the versions it names, and reading resumes from those positions.
 
-[docs/design.md](docs/design.md) covers the details, the limits, and a data-loss case the chaos test found: Kafka Connect, killed seconds after its first snapshot, forgot its position and skipped changes.
+[docs/design.md](docs/design.md) covers the details, the limits, and two failures the chaos test found. Kafka Connect, killed seconds after its first snapshot, forgot its position and skipped changes. And after a restart, a marker counted 47 events for a transaction that had 150.
 
 ## Tests
 
 - **Simulated streams.** 400 random histories with repeated, partial and reordered messages. Every batch must match a state the source really had. The table-by-table approach has to fail this test, which shows that the test can fail.
 - **A crash after every write.** The writer is stopped between any two steps, including during recovery.
-- **Chaos in CI.** Three runs against real services on every push, one of them with a new seed.
+- **Chaos in CI.** Six runs against real services on every push, one of them with a new seed.
 
 ## Layout
 

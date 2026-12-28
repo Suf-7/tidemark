@@ -68,7 +68,7 @@ code { font-size: .92em; }
 
   <h2>How it stays right</h2>
   <ol>
-    <li><strong>Rebuild transactions.</strong> Debezium marks where each transaction ends and how many events it had. Tidemark holds events until all of them are here, then releases transactions in commit order.</li>
+    <li><strong>Rebuild transactions.</strong> Debezium marks where each transaction ends. Tidemark holds events until Kafka shows that none are missing, then releases transactions in commit order.</li>
     <li><strong>Publish all tables at once.</strong> Delta Lake commits one table at a time. After writing them, Tidemark creates one small file naming the version of each table. Readers follow that file, so they never see half a batch.</li>
     <li><strong>Recover by rewinding.</strong> The same file stores the Kafka positions. After a crash, tables go back to the versions it names, and reading resumes from those positions.</li>
   </ol>

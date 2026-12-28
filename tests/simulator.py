@@ -25,6 +25,7 @@ class Source:
             "transfers": {},
         }
         self.topics: dict[tuple[str, int], list] = defaultdict(list)
+        self.ends_at: dict[int, dict] = {}
         self.lsn = 1000
         self.xid = 1
         self.history: list[tuple[int, dict]] = []  # state after every commit
@@ -36,6 +37,9 @@ class Source:
             partition = key["id"] % 3
         log = self.topics[topic, partition]
         log.append((json.dumps(key).encode(), json.dumps(value).encode()))
+        if value.get("status") == "END":
+            # The least that Kafka can show to someone who can read this marker.
+            self.ends_at[len(log) - 1] = {p: len(m) for p, m in self.topics.items()}
 
     def _remember(self, lsn: int) -> None:
         state = {
@@ -119,15 +123,28 @@ class Source:
                 self._put(*message)
 
     def partial_then_crash(self) -> None:
-        """Send part of a new transaction, crash, then send all of it."""
+        """Send part of a new transaction, crash, then finish it.
+
+        Debezium either sends it all again, or carries on from where it was. In
+        the second case its END marker may count only the events after the crash.
+        """
         before = {p: len(log) for p, log in self.topics.items()}
         self.transact()
         for partition, log in self.topics.items():
             del log[before.get(partition, 0) :]
+        kept = len(self.topics["bank.transaction", 0])
+        self.ends_at = {o: e for o, e in self.ends_at.items() if o < kept}
         messages = self.sent[-1]
-        for message in messages[: self.random.randrange(1, len(messages))]:
+        cut = self.random.randrange(1, len(messages))
+        for message in messages[:cut]:
             self._put(*message)
-        for message in messages:
+        if self.random.random() < 0.5:
+            cut = 0
+        else:
+            topic, key, end = messages[-1]
+            end = end | {"event_count": len(messages) - 1 - cut}
+            messages[-1] = topic, key, end
+        for message in messages[cut:]:
             self._put(*message)
 
 
@@ -138,6 +155,20 @@ class Reader:
         self.source = source
         self.random = random.Random(seed)
         self.at = defaultdict(int, positions)
+        self.barrier = None
+
+    def settle(self, assembler) -> None:
+        """What Sink._settle does, with the earliest answer Kafka could give."""
+        if self.barrier is None:
+            marker = self.at["bank.transaction", 0] - 1
+            while marker >= 0 and marker not in self.source.ends_at:
+                marker -= 1
+            ends = self.source.ends_at.get(marker, {})
+            self.barrier = assembler.newest_marker(), ends
+        lsn, ends = self.barrier
+        if all(self.at[p] >= end for p, end in ends.items()):
+            assembler.settle(lsn)
+            self.barrier = None
 
     def feed(self, assembler, limit: int) -> int:
         fed = 0
@@ -156,6 +187,8 @@ class Reader:
                 assembler.add(*partition, offset, key, value)
                 self.at[partition] = offset + 1
                 fed += 1
+        self.settle(assembler)
+        self.settle(assembler)
         return fed
 
 

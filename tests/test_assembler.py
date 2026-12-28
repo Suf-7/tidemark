@@ -1,12 +1,18 @@
 """Every prefix the assembler releases must be a state the source really had."""
 
 import copy
+import json
 import random
 
 import pytest
 from simulator import Reader, Source, build
 
-from tidemark.assembler import Assembler, PerTableAssembler, SourceReset
+from tidemark.assembler import (
+    Assembler,
+    MissingEvents,
+    PerTableAssembler,
+    SourceReset,
+)
 
 
 def apply(state: dict, batch) -> None:
@@ -90,18 +96,39 @@ def test_leftovers_of_a_replay_do_not_hold_the_position_back():
     assert assembler.positions() == ends
 
 
-def test_too_many_events_is_an_error_not_a_guess():
+def test_a_low_count_does_not_release_part_of_a_transaction():
+    """Found by the chaos test: a marker said 47 for a transaction of 150."""
     source = Source(1)
     source.snapshot()
     source.transact()
-    topic, key, value = source.sent[0][1]
-    extra = copy.deepcopy(value)
-    extra["source"]["lsn"] += 1_000_000
-    source._put(topic, key, extra)
+    marker = source.topics["bank.transaction", 0]
+    key, value = marker[-1]
+    marker[-1] = key, json.dumps(json.loads(value) | {"event_count": 1}).encode()
+    assembler = Assembler("bank")
+    for partition, log in source.topics.items():
+        if partition[0] != "bank.public.transfers":
+            for offset, (key, value) in enumerate(log):
+                assembler.add(*partition, offset, key, value)
+    reader = Reader(source, 1, {p: len(m) for p, m in source.topics.items()})
+    missing = next(p for p in source.topics if p[0] == "bank.public.transfers")
+    reader.at[missing] = 0
+    assembler.take()
+    reader.settle(assembler)
+    assert assembler.take() is None
+    reader.feed(assembler, 100)
+    assert len(assembler.take().changes) == len(source.sent[0]) - 2
+
+
+def test_a_lost_event_is_an_error_not_a_guess():
+    source = Source(1)
+    source.snapshot()
+    source.transact()
+    source.topics["bank.public.transfers", source.sent[0][3][1]["id"] % 3].pop()
+    source.ends_at = {k: dict.fromkeys(v, 0) for k, v in source.ends_at.items()}
     assembler = Assembler("bank")
     Reader(source, 1, {}).feed(assembler, 10**6)
     assembler.take()
-    with pytest.raises(RuntimeError, match="END marker says"):
+    with pytest.raises(MissingEvents, match="END marker counts"):
         assembler.take()
 
 

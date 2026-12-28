@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
   schedule:
     - cron: "0 3 * * 1"
 permissions:
@@ -31,8 +32,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Two fixed seeds, and a new one on every push.
-        seed: ["1", "2", "new"]
+        # Five fixed seeds, and a new one on every push.
+        seed: ["1", "2", "3", "4", "5", "new"]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
