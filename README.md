@@ -22,16 +22,16 @@ The test is a small bank whose books must always balance. While clients move mon
 2. Each balance equals its opening balance plus transfers in, less transfers out.
 3. At the end, every row matches Postgres.
 
-Six runs in CI on 28 December 2026, about a minute each:
+Six runs in CI on 29 December 2026, about a minute each:
 
 | | Table by table | Tidemark |
 |---|---:|---:|
-| Versions published | 211 | 142 |
-| Versions that did not balance | **77** | **0** |
-| Worst error in the total | $2,641 | $0 |
+| Versions published | 225 | 157 |
+| Versions that did not balance | **76** | **0** |
+| Worst error in the total | $3,026 | $0 |
 | Rows that differ from Postgres at the end | 0 | 0 |
 
-They cover 69,364 transactions and 51 kills.
+They cover 75,684 transactions and 51 kills.
 
 The table-by-table pipeline is there for comparison. It reads the same topics and also skips repeated events. It is only judged once its first load is complete.
 

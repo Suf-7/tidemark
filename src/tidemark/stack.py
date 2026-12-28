@@ -14,6 +14,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import psycopg
@@ -91,8 +92,8 @@ class Stack:
     def logs(self, service: str) -> str:
         raise NotImplementedError
 
-    def kafka_transactions(self, *args: str) -> None:
-        """Run Kafka's own kafka-transactions.sh."""
+    def kafka_transactions(self, *args: str) -> bool:
+        """Run Kafka's own kafka-transactions.sh. Returns True if it succeeds."""
         raise NotImplementedError
 
 
@@ -117,10 +118,14 @@ class ComposeStack(Stack):
     def logs(self, service: str) -> str:
         return self._run("logs", "--no-color", "--tail", "3000", service, check=False)
 
-    def kafka_transactions(self, *args: str) -> None:
+    def kafka_transactions(self, *args: str) -> bool:
         tool = "/opt/kafka/bin/kafka-transactions.sh"
         server = ["--bootstrap-server", "localhost:9092"]
-        self._run("exec", "-T", "kafka", tool, *server, *args)
+        try:
+            self._run("exec", "-T", "kafka", tool, *server, *args)
+        except RuntimeError:
+            return False
+        return True
 
 
 class LocalStack(Stack):
@@ -264,11 +269,11 @@ class LocalStack(Stack):
         path = self.state / f"{service}.log"
         return path.read_text(errors="replace")[-400000:] if path.exists() else ""
 
-    def kafka_transactions(self, *args: str) -> None:
+    def kafka_transactions(self, *args: str) -> bool:
         tool = str(self.tools / "kafka/bin/kafka-transactions.sh")
         env = {**self.env, "LOG_DIR": str(self.state / "tool-logs")}
         command = [tool, "--bootstrap-server", KAFKA, *args]
-        subprocess.run(command, check=True, capture_output=True, env=env)
+        return subprocess.run(command, capture_output=True, env=env).returncode == 0
 
 
 def _alive(pid: str) -> bool:
@@ -357,13 +362,19 @@ class Operator:
             for p, (start, since) in self._stuck.items()
             if now - since > self.HANGING_AFTER
         }
-        for (topic, partition), start in hanging.items():
-            self.stack.kafka_transactions(
-                "abort", "--topic", topic, "--partition", str(partition),
-                "--start-offset", str(start),
-            )  # fmt: skip
+
+        def abort(item: tuple[tuple[str, int], int]) -> bool:
+            (topic, partition), start = item
+            where = ["--topic", topic, "--partition", str(partition)]
+            return self.stack.kafka_transactions(
+                "abort", *where, "--start-offset", str(start)
+            )
+
+        # An abort is refused if the transaction has closed by itself by now.
+        with ThreadPoolExecutor(8) as pool:
+            cleared = list(pool.map(abort, hanging.items()))
         if hanging:
-            self.aborted += 1
+            self.aborted += any(cleared)
             self._stuck.clear()
 
     def _open_transactions(self) -> dict[tuple[str, int], int]:

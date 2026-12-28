@@ -60,6 +60,16 @@ Two things changed:
 1. Kafka Connect now runs with `exactly.once.source.support`. Events and the connector's position are committed in one Kafka transaction, so one cannot survive without the other.
 2. The position can still be lost in other ways, such as someone resetting the connector. The check for complete transactions covers the notifications topic too, so the sink reads about a second snapshot before it applies anything after it. If a second snapshot has started, it stops with an error.
 
+## A pipeline that stops
+
+Killing the Kafka broker over and over sometimes stopped the pipeline for good. Kafka's transaction coordinator said the connector had no open transaction, while the partitions still held one open. Such a hanging transaction never times out, consumers cannot read past it, and restarting Kafka Connect does not help.
+
+Nothing wrong is published when this happens. The lake stays at its last good version and falls behind. The way out is to abort the transaction with Kafka's own `kafka-transactions.sh`. That is safe here, because the connector's position was part of the same transaction, so the events are sent again.
+
+The chaos test does this when a transaction has been open for 15 seconds, three times its timeout, and counts it in the report as `hanging_transactions_cleared`. I have not found the cause inside Kafka. The test has a single broker without replicas, which is not how Kafka is meant to be run.
+
+In production this needs an alert on how far the lake is behind.
+
 ## Limits
 
 - **One sink process.** Transactions are applied in a single order, so there is nothing to scale out. If a second sink starts by mistake, the version checks stop one of them. Those checks catch mistakes; they are not a lock.
