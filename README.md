@@ -50,7 +50,7 @@ tidemark chaos --seconds 60 --seed 1
 Then query any version the run published:
 
 ```bash
-tidemark query --lake work/tidemark --commit 20 "select count(*), sum(balance) from accounts"
+tidemark query --lake work/tidemark --commit 10 "select count(*), sum(balance) from accounts"
 ```
 
 There is also a way to run it [without Docker](docs/without-docker.md).
