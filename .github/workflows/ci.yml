@@ -48,7 +48,7 @@ jobs:
           [ "$seed" = new ] && seed=${{ github.run_id }}
           tidemark chaos --seconds 60 --seed "$seed"
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: chaos-${{ matrix.seed }}
           path: |
